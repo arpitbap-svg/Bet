@@ -9,11 +9,32 @@ const { useMultiFileAuthState, DisconnectReason, Browsers } = baileys;
 const pino = require('pino');
 const cron = require('node-cron');
 
-let createCanvas = null;
-try {
-    ({ createCanvas } = require('@napi-rs/canvas'));
-} catch (e) {
-    createCanvas = null;
+// ==========================================
+// Global Crash Shield (Render Auto-Restart Fix)
+// ==========================================
+process.on('uncaughtException', (err) => {
+    console.error('[CRASH SHIELD] Uncaught Exception:', err?.message || err);
+});
+process.on('unhandledRejection', (reason) => {
+    console.error('[CRASH SHIELD] Unhandled Rejection:', reason?.message || reason);
+});
+
+// Lazy-load Canvas taaki idle RAM 512MB limit ke andar rahe
+let cachedCreateCanvas = null;
+let canvasLoadAttempted = false;
+const hasCanvasInstalled = fs.existsSync(path.join(__dirname, 'node_modules', '@napi-rs', 'canvas'));
+
+function getCreateCanvas() {
+    if (!canvasLoadAttempted) {
+        canvasLoadAttempted = true;
+        try {
+            const mod = require('@napi-rs/canvas');
+            cachedCreateCanvas = mod.createCanvas || null;
+        } catch (e) {
+            cachedCreateCanvas = null;
+        }
+    }
+    return cachedCreateCanvas;
 }
 
 const AUTH_DIR = path.join(__dirname, 'auth_info');
@@ -225,8 +246,8 @@ const DEFAULT_SETTINGS = {
     answerDelayMins: 90,
     minAttemptsForAnswer: 2,
     antiCheatEnabled: true,
-    pollGapLimitSecs: 60,        // Har poll ke liye 1 minute (60 sec)
-    antiCheatTarget: 'group',    // 'group' (Naam + @Tag), 'dm' (Personal DM), 'both' (Dono)
+    pollGapLimitSecs: 60,
+    antiCheatTarget: 'group',
     dailyRankEnabled: true,
     dailyRankTime: '07:30',
     dailyRankTarget: 'yesterday',
@@ -294,12 +315,12 @@ function loadLeaderboard() {
 function saveLeaderboard() {
     try {
         const pollIds = Object.keys(leaderboard.polls);
-        if (pollIds.length > 150) {
-            const toDelete = pollIds.slice(0, pollIds.length - 150);
+        if (pollIds.length > 100) {
+            const toDelete = pollIds.slice(0, pollIds.length - 100);
             for (const id of toDelete) delete leaderboard.polls[id];
         }
-        if (leaderboard.batches.length > 40) {
-            leaderboard.batches = leaderboard.batches.slice(-40);
+        if (leaderboard.batches.length > 30) {
+            leaderboard.batches = leaderboard.batches.slice(-30);
         }
         fs.writeFileSync(LEADERBOARD_FILE, JSON.stringify(leaderboard, null, 2));
     } catch (e) {
@@ -355,6 +376,8 @@ loadLeaderboard();
 // Bot State
 let globalSock = null;
 let reconnectTimer = null;
+let isStartingBot = false;
+let isCheckingPending = false;
 let botStatus = 'Starting...';
 let latestQR = '';
 let latestPairingCode = '';
@@ -372,7 +395,7 @@ const activityLogs = [];
 const sentMessageCache = new Map();
 const processedSlashIds = new Set();
 const userSlashCooldown = new Map();
-const antiCheatTimers = new Map(); // key: `${batchId}:${voterId}` -> Timeout
+const antiCheatTimers = new Map();
 
 function addLog(msg) {
     const time = new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' });
@@ -397,6 +420,18 @@ function safeJson(obj) {
 
 function sleep(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function getRamMB() {
+    return Math.round(process.memoryUsage().rss / 1024 / 1024);
+}
+
+function formatUptime() {
+    const s = Math.floor(process.uptime());
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    if (h > 0) return `${h}h ${m}m`;
+    return `${m}m ${s % 60}s`;
 }
 
 function normJid(jid) {
@@ -493,7 +528,6 @@ async function sendAntiCheatWarning(batch, track) {
                     addLog(`⚠️ DM warning fail (${studentName}): ${dmErr.message}`);
                 }
             }
-            // Agar DM fail ho aur mode sirf 'dm' tha, toh group fallback bhej dein
             if (!dmSent && mode === 'dm') {
                 const gId = batch.groupId || targetGroupId || (await getTargetGroup()).id;
                 await globalSock.sendMessage(gId, {
@@ -519,14 +553,12 @@ function trackAntiCheatOnVote(poll, voterId, studentName, mentionJid, dmJid) {
     const now = Date.now();
     const timerKey = `${batch.id}:${voterId}`;
 
-    // Purana timer clear karein
     if (antiCheatTimers.has(timerKey)) {
         clearTimeout(antiCheatTimers.get(timerKey));
         antiCheatTimers.delete(timerKey);
     }
 
     const prev = batch.voterTrack[voterId];
-    // Backup gap check (agar server restart hone par purana timer miss hua ho)
     if (prev && prev.lastVoteAt > 0 && (now - prev.lastVoteAt) > limitMs && !prev.warnedForLastVote) {
         prev.name = studentName;
         prev.mentionJid = mentionJid || prev.mentionJid;
@@ -535,7 +567,6 @@ function trackAntiCheatOnVote(poll, voterId, studentName, mentionJid, dmJid) {
         sendAntiCheatWarning(batch, prev);
     }
 
-    // Current vote record update karein
     batch.voterTrack[voterId] = {
         name: studentName,
         mentionJid: mentionJid || prev?.mentionJid || voterId,
@@ -545,23 +576,17 @@ function trackAntiCheatOnVote(poll, voterId, studentName, mentionJid, dmJid) {
     };
     saveLeaderboard();
 
-    // Check karein ki is student ke kitne polls bache hain
     let votedCount = 0;
     for (const pid of batch.pollIds) {
         if (leaderboard.polls[pid]?.votes?.[voterId]) votedCount++;
     }
-    if (votedCount >= batch.pollIds.length) {
-        // Saare polls complete ho gaye -> koi timer nahi chahiye
-        return;
-    }
+    if (votedCount >= batch.pollIds.length) return;
 
-    // Next poll ke liye 1-minute countdown start karein
     const timer = setTimeout(async () => {
         antiCheatTimers.delete(timerKey);
         const freshBatch = leaderboard.batches.find(b => b.id === batch.id);
         if (!freshBatch) return;
 
-        // Agar quiz ke saare polls lock ho chuke hain toh warning na bhejein
         const allLocked = freshBatch.pollIds.every(pid => leaderboard.polls[pid]?.locked);
         if (allLocked) return;
 
@@ -613,9 +638,13 @@ async function handleSlashQuestion(msg) {
         const lastUsed = userSlashCooldown.get(senderId) || 0;
         if (now - lastUsed < 6000) return;
         userSlashCooldown.set(senderId, now);
+        if (userSlashCooldown.size > 200) {
+            const firstKey = userSlashCooldown.keys().next().value;
+            userSlashCooldown.delete(firstKey);
+        }
 
         processedSlashIds.add(msgId);
-        if (processedSlashIds.size > 300) {
+        if (processedSlashIds.size > 200) {
             const first = processedSlashIds.values().next().value;
             processedSlashIds.delete(first);
         }
@@ -782,13 +811,14 @@ function drawCrown(ctx, cx, bottomY) {
 }
 
 function generateLeaderboardImage({ title, subtitle, list }) {
-    if (!createCanvas) return null;
+    const createCanvasFn = getCreateCanvas();
+    if (!createCanvasFn) return null;
 
     const W = 900;
     const extraRows = Math.min(Math.max(list.length - 3, 0), 7);
     const H = extraRows > 0 ? 640 + extraRows * 68 + 75 : 700;
 
-    const canvas = createCanvas(W, H);
+    const canvas = createCanvasFn(W, H);
     const ctx = canvas.getContext('2d');
 
     const bgGrad = ctx.createLinearGradient(0, 0, W, H);
@@ -1212,7 +1242,6 @@ function handlePollVoteMessage(msg) {
         saveLeaderboard();
         addLog(`🗳️ ${studentName} ne vote lock kiya (${isCorrect ? '✅ Sahi' : '❌ Galat'})`);
 
-        // 1-Minute Anti-Cheat Timer track karein
         const mentionJid = pnJid || rawParticipant || voterId;
         const dmJid = pnJid || rawParticipant || voterId;
         trackAntiCheatOnVote(poll, voterId, studentName, mentionJid, dmJid);
@@ -1280,24 +1309,31 @@ async function sendBatchAnswerKey(batch) {
 }
 
 async function checkPendingAnswerKeys() {
-    if (!isLinked) return;
-    const now = Date.now();
-    for (const batch of leaderboard.batches) {
-        if (batch.answerSent) continue;
-        const elapsedMins = (now - batch.createdAt) / 60000;
-        const delayMins = Number(batch.delayMins) || 90;
-        const minAttempts = Number(batch.minAttempts) || 1;
-        const voterCount = getBatchUniqueVoters(batch);
+    if (!isLinked || isCheckingPending) return;
+    isCheckingPending = true;
+    try {
+        const now = Date.now();
+        for (const batch of leaderboard.batches) {
+            if (batch.answerSent) continue;
+            const elapsedMins = (now - batch.createdAt) / 60000;
+            const delayMins = Number(batch.delayMins) || 90;
+            const minAttempts = Number(batch.minAttempts) || 1;
+            const voterCount = getBatchUniqueVoters(batch);
 
-        if (elapsedMins >= delayMins) {
-            if (voterCount >= minAttempts || elapsedMins >= delayMins + 60) {
-                await sendBatchAnswerKey(batch);
-            } else if (!batch.waitLogged) {
-                batch.waitLogged = true;
-                saveLeaderboard();
-                addLog(`⏳ Answer Key ready (${batch.label}), lekin abhi ${voterCount}/${minAttempts} attempts hain — thoda aur wait kar raha hu...`);
+            if (elapsedMins >= delayMins) {
+                if (voterCount >= minAttempts || elapsedMins >= delayMins + 60) {
+                    await sendBatchAnswerKey(batch);
+                } else if (!batch.waitLogged) {
+                    batch.waitLogged = true;
+                    saveLeaderboard();
+                    addLog(`⏳ Answer Key ready (${batch.label}), lekin abhi ${voterCount}/${minAttempts} attempts hain — thoda aur wait kar raha hu...`);
+                }
             }
         }
+    } catch (e) {
+        addLog(`⚠️ Pending answer check error: ${e.message}`);
+    } finally {
+        isCheckingPending = false;
     }
 }
 
@@ -1419,7 +1455,7 @@ function moveProgressBackward() {
 }
 
 // ==========================================
-// WhatsApp Session & Group Helpers
+// WhatsApp Session & Memory-Safe Socket Cleanup
 // ==========================================
 function clearSession() {
     try { fs.rmSync(AUTH_DIR, { recursive: true, force: true }); } catch (e) {}
@@ -1431,19 +1467,32 @@ function stopCurrentSocket() {
         reconnectTimer = null;
     }
     if (globalSock) {
-        try {
-            globalSock.ev.removeAllListeners('connection.update');
-            globalSock.ev.removeAllListeners('creds.update');
-            globalSock.ev.removeAllListeners('messages.upsert');
-            globalSock.end();
-        } catch (e) {}
+        const oldSock = globalSock;
         globalSock = null;
+        try {
+            if (oldSock.ev) {
+                oldSock.ev.removeAllListeners('connection.update');
+                oldSock.ev.removeAllListeners('creds.update');
+                oldSock.ev.removeAllListeners('messages.upsert');
+            }
+        } catch (e) {}
+        try {
+            if (oldSock.ws && typeof oldSock.ws.close === 'function') {
+                oldSock.ws.close();
+            }
+        } catch (e) {}
+        try {
+            oldSock.end(undefined);
+        } catch (e) {}
     }
 }
 
-function restartBot(delayMs = 2000) {
+function restartBot(delayMs = 2500) {
     stopCurrentSocket();
-    reconnectTimer = setTimeout(() => { startBot(); }, delayMs);
+    reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        startBot();
+    }, delayMs);
 }
 
 async function refreshGroups() {
@@ -1800,7 +1849,7 @@ SIRF VALID JSON ARRAY RETURN KARO, aur koi extra text mat likho. Exact JSON form
                 const msgId = sentMsg?.key?.id;
                 if (msgId && sentMsg?.message) {
                     sentMessageCache.set(msgId, sentMsg.message);
-                    if (sentMessageCache.size > 120) {
+                    if (sentMessageCache.size > 80) {
                         const firstKey = sentMessageCache.keys().next().value;
                         sentMessageCache.delete(firstKey);
                     }
@@ -1841,7 +1890,7 @@ SIRF VALID JSON ARRAY RETURN KARO, aur koi extra text mat likho. Exact JSON form
                     createdAt: Date.now(),
                     delayMins,
                     minAttempts,
-                    answerSent: !autoAns, // Sirf MCQ mode mein auto answer off rahega, par Anti-Cheat tracking chalti rahegi
+                    answerSent: !autoAns,
                     waitLogged: false,
                     pollIds: sentPollIds,
                     voterTrack: {}
@@ -2013,6 +2062,7 @@ function getDashboardHTML(activeTab = 'home', toastMsg = '') {
     const pendingBatches = leaderboard.batches.filter(b => !b.answerSent);
     const todayRanked = getRankedEntries('daily', 'today').list;
     const weeklyRanked = getRankedEntries('weekly').list;
+    const ramMB = getRamMB();
 
     const startChapterOptions = SYLLABUS.map(
         ch => `<option value="${ch.id}" ${prog.chapter.id === ch.id ? 'selected' : ''}>${escapeHtml(ch.name)}${ch.important ? ' ⭐' : ''}</option>`
@@ -2244,8 +2294,8 @@ function getDashboardHTML(activeTab = 'home', toastMsg = '') {
                     <div class="stat-val">${escapeHtml(settings.groupName)}</div>
                 </div>
                 <div class="stat-mini">
-                    <div class="stat-label">Anti-Cheat</div>
-                    <div class="stat-val">${settings.antiCheatEnabled ? '🛡️ ' + Number(settings.pollGapLimitSecs) + 's ON' : '🔴 OFF'}</div>
+                    <div class="stat-label">RAM / Uptime</div>
+                    <div class="stat-val" id="ram-stat">${ramMB}MB • ${formatUptime()}</div>
                 </div>
                 <div class="stat-mini">
                     <div class="stat-label">Weekly Votes</div>
@@ -2362,7 +2412,7 @@ function getDashboardHTML(activeTab = 'home', toastMsg = '') {
             <div class="card">
                 <div class="card-header">
                     <h3 class="card-title">🏆 Live Leaderboard Image</h3>
-                    <span class="pill-badge">${createCanvas ? '🖼️ HD Image ON' : '⚠️ Update package.json'}</span>
+                    <span class="pill-badge">${hasCanvasInstalled ? '🖼️ HD Image ON' : '⚠️ Update package.json'}</span>
                 </div>
 
                 <div class="seg-tabs">
@@ -2372,7 +2422,7 @@ function getDashboardHTML(activeTab = 'home', toastMsg = '') {
                 </div>
 
                 <div class="lb-preview-wrap">
-                    ${createCanvas
+                    ${hasCanvasInstalled
                         ? `<img id="lb-img" src="/api/leaderboard-image?period=daily&day=today&t=${Date.now()}" alt="Leaderboard Preview">`
                         : `<div style="padding:20px; color:#fbbf24; font-size:13px;">Image preview ke liye GitHub par <b>package.json</b> mein <b>@napi-rs/canvas</b> add karke redeploy karein.</div>`
                     }
@@ -2921,9 +2971,11 @@ function getDashboardHTML(activeTab = 'home', toastMsg = '') {
                     var statusShort = document.getElementById('status-short');
                     var statusDot = document.getElementById('status-dot');
                     var authBox = document.getElementById('auth-box');
+                    var ramEl = document.getElementById('ram-stat');
 
                     if (statusText) statusText.innerText = d.status;
                     if (statusShort) statusShort.innerText = d.isLinked ? 'Online' : 'Linking...';
+                    if (ramEl && d.ramMB) ramEl.innerText = d.ramMB + 'MB • ' + d.uptime;
                     if (statusDot) {
                         if (d.isLinked) statusDot.classList.add('live');
                         else statusDot.classList.remove('live');
@@ -2995,12 +3047,33 @@ function getDashboardHTML(activeTab = 'home', toastMsg = '') {
 }
 
 // ==========================================
-// HTTP Server
+// HTTP Server (With Lightweight /ping + 0.0.0.0 Bind)
 // ==========================================
 const PORT = process.env.PORT || 3000;
-http.createServer((req, res) => {
-    const urlObj = new URL(req.url, `http://localhost:${PORT}`);
+const server = http.createServer((req, res) => {
+    req.on('error', () => {});
+    res.on('error', () => {});
+
+    let urlObj;
+    try {
+        urlObj = new URL(req.url, `http://localhost:${PORT}`);
+    } catch (e) {
+        res.writeHead(400);
+        return res.end('Bad Request');
+    }
     const pathname = urlObj.pathname;
+
+    // Fast Ping / Health Endpoint (Cron-job.org ke liye — ZERO RAM spike)
+    if ((req.method === 'GET' || req.method === 'HEAD') && (pathname === '/ping' || pathname === '/health')) {
+        res.writeHead(200, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' });
+        if (req.method === 'HEAD') return res.end();
+        return res.end(`OK | WA: ${isLinked ? 'Online' : 'Offline'} | RAM: ${getRamMB()}MB | Uptime: ${formatUptime()}`);
+    }
+
+    if (req.method === 'HEAD' && pathname === '/') {
+        res.writeHead(200);
+        return res.end();
+    }
 
     if (req.method === 'GET' && pathname === '/') {
         const tab = urlObj.searchParams.get('tab') || 'home';
@@ -3010,10 +3083,12 @@ http.createServer((req, res) => {
     }
 
     if (req.method === 'GET' && pathname === '/api/status') {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
         return res.end(JSON.stringify({
             status: botStatus,
             isLinked,
+            ramMB: getRamMB(),
+            uptime: formatUptime(),
             qr: latestQR,
             pairingCode: latestPairingCode,
             wantPairingCode,
@@ -3043,210 +3118,225 @@ http.createServer((req, res) => {
 
     if (req.method === 'POST') {
         let body = '';
-        req.on('data', chunk => { body += chunk.toString(); });
+        let aborted = false;
+        req.on('data', chunk => {
+            if (aborted) return;
+            body += chunk.toString();
+            if (body.length > 200000) {
+                aborted = true;
+                res.writeHead(413);
+                res.end('Payload Too Large');
+            }
+        });
         req.on('end', async () => {
+            if (aborted) return;
             const params = new URLSearchParams(body);
             let redirectTab = 'home';
             let toast = '';
 
-            if (pathname === '/save-rank-settings') {
-                settings.antiCheatEnabled = params.get('antiCheatEnabled') !== 'false';
-                settings.pollGapLimitSecs = clampInt(params.get('pollGapLimitSecs'), 15, 600, 60);
-                const acTarget = params.get('antiCheatTarget');
-                settings.antiCheatTarget = ['group', 'dm', 'both'].includes(acTarget) ? acTarget : 'group';
+            try {
+                if (pathname === '/save-rank-settings') {
+                    settings.antiCheatEnabled = params.get('antiCheatEnabled') !== 'false';
+                    settings.pollGapLimitSecs = clampInt(params.get('pollGapLimitSecs'), 15, 600, 60);
+                    const acTarget = params.get('antiCheatTarget');
+                    settings.antiCheatTarget = ['group', 'dm', 'both'].includes(acTarget) ? acTarget : 'group';
 
-                settings.answerDelayMins = clampInt(params.get('answerDelayMins'), 5, 480, 90);
-                settings.minAttemptsForAnswer = clampInt(params.get('minAttemptsForAnswer'), 1, 50, 2);
-                settings.dailyRankEnabled = params.get('dailyRankEnabled') === 'true';
-                settings.dailyRankTime = params.get('dailyRankTime') || '07:30';
-                settings.dailyRankTarget = params.get('dailyRankTarget') === 'today' ? 'today' : 'yesterday';
-                settings.weeklyRankEnabled = params.get('weeklyRankEnabled') === 'true';
-                settings.weeklyRankDay = clampInt(params.get('weeklyRankDay'), 0, 6, 0);
-                settings.weeklyRankTime = params.get('weeklyRankTime') || '20:00';
-                saveConfig();
-                addLog(`🛡️ Anti-Cheat (${settings.antiCheatEnabled ? settings.pollGapLimitSecs + 's, ' + settings.antiCheatTarget : 'OFF'}) & Rank settings saved!`);
-                redirectTab = 'rank';
-                toast = '✅ Anti-Cheat & Leaderboard settings save ho gayi!';
-            } else if (pathname === '/send-leaderboard') {
-                const period = params.get('period') === 'weekly' ? 'weekly' : 'daily';
-                const day = params.get('day') === 'yesterday' ? 'yesterday' : 'today';
-                sendLeaderboardToGroup(period, day, true);
-                redirectTab = 'rank';
-                toast = period === 'weekly'
-                    ? '🏆 Weekly Winner Image group mein bheji ja rahi hai...'
-                    : '📤 Daily Leaderboard Image group mein bheji ja rahi hai...';
-            } else if (pathname === '/send-pending-answers') {
-                const pending = leaderboard.batches.filter(b => !b.answerSent);
-                if (pending.length === 0) {
-                    toast = 'ℹ️ Koi pending Answer Key nahi hai.';
-                } else {
-                    (async () => {
-                        for (const b of pending) {
-                            await sendBatchAnswerKey(b);
-                            await sleep(1500);
+                    settings.answerDelayMins = clampInt(params.get('answerDelayMins'), 5, 480, 90);
+                    settings.minAttemptsForAnswer = clampInt(params.get('minAttemptsForAnswer'), 1, 50, 2);
+                    settings.dailyRankEnabled = params.get('dailyRankEnabled') === 'true';
+                    settings.dailyRankTime = params.get('dailyRankTime') || '07:30';
+                    settings.dailyRankTarget = params.get('dailyRankTarget') === 'today' ? 'today' : 'yesterday';
+                    settings.weeklyRankEnabled = params.get('weeklyRankEnabled') === 'true';
+                    settings.weeklyRankDay = clampInt(params.get('weeklyRankDay'), 0, 6, 0);
+                    settings.weeklyRankTime = params.get('weeklyRankTime') || '20:00';
+                    saveConfig();
+                    addLog(`🛡️ Anti-Cheat (${settings.antiCheatEnabled ? settings.pollGapLimitSecs + 's, ' + settings.antiCheatTarget : 'OFF'}) & Rank settings saved!`);
+                    redirectTab = 'rank';
+                    toast = '✅ Anti-Cheat & Leaderboard settings save ho gayi!';
+                } else if (pathname === '/send-leaderboard') {
+                    const period = params.get('period') === 'weekly' ? 'weekly' : 'daily';
+                    const day = params.get('day') === 'yesterday' ? 'yesterday' : 'today';
+                    sendLeaderboardToGroup(period, day, true);
+                    redirectTab = 'rank';
+                    toast = period === 'weekly'
+                        ? '🏆 Weekly Winner Image group mein bheji ja rahi hai...'
+                        : '📤 Daily Leaderboard Image group mein bheji ja rahi hai...';
+                } else if (pathname === '/send-pending-answers') {
+                    const pending = leaderboard.batches.filter(b => !b.answerSent);
+                    if (pending.length === 0) {
+                        toast = 'ℹ️ Koi pending Answer Key nahi hai.';
+                    } else {
+                        (async () => {
+                            for (const b of pending) {
+                                await sendBatchAnswerKey(b);
+                                await sleep(1500);
+                            }
+                        })();
+                        toast = `✅ ${pending.length} pending Answer Key(s) abhi bheji ja rahi hain...`;
+                    }
+                    redirectTab = 'rank';
+                } else if (pathname === '/reset-leaderboard') {
+                    leaderboard.daily = {};
+                    leaderboard.weekly = {};
+                    saveLeaderboard();
+                    addLog('🗑️ Daily aur Weekly Leaderboard scores reset kar diye gaye.');
+                    redirectTab = 'rank';
+                    toast = '🗑️ Leaderboard scores reset ho gaye!';
+                } else if (pathname === '/save-progress') {
+                    settings.progressEnabled = params.get('progressEnabled') === 'true';
+                    settings.progressUnit = params.get('progressUnit') === 'topic' ? 'topic' : 'chapter';
+                    settings.progressScope = params.get('progressScope') === 'selected' ? 'selected' : 'all';
+                    settings.progressAdvanceRule = params.get('progressAdvanceRule') === 'every_slot' ? 'every_slot' : 'daily';
+                    settings.progressChapterId = params.get('progressChapterId') || '1';
+                    settings.progressTopicIndex = parseInt(params.get('progressTopicIndex') || '0', 10) || 0;
+                    settings.progressLastStudyDate = '';
+                    saveConfig();
+
+                    const snap = getProgressSnapshot();
+                    addLog(`🚀 Auto-Course ${settings.progressEnabled ? 'ON' : 'OFF'} (${settings.progressUnit}) | Start: ${snap.chapter.name}`);
+                    redirectTab = 'course';
+                    toast = '✅ Auto-Course settings save ho gayi!';
+                } else if (pathname === '/progress-next') {
+                    moveProgressForward(true);
+                    redirectTab = 'course';
+                    toast = '⏭️ Next par shift kar diya!';
+                } else if (pathname === '/progress-prev') {
+                    moveProgressBackward();
+                    redirectTab = 'course';
+                    toast = '⏮️ Pichle par aa gaye!';
+                } else if (pathname === '/send-current-course') {
+                    const mode = params.get('mode') || 'qa';
+                    const fromTab = params.get('fromTab') || 'home';
+                    const snap = getProgressSnapshot();
+                    const isPoll = mode === 'poll';
+
+                    sendAIContent({
+                        chapterIds: [snap.chapter.id],
+                        specificTopic: snap.isChapterMode ? '' : snap.topic,
+                        type: isPoll ? 'WhatsApp Poll + Auto Answer' : 'Short + Long Q&A (Combo)',
+                        count: settings.slot2Count,
+                        shortCount: settings.slot1ShortCount,
+                        longCount: settings.slot1LongCount,
+                        courseMeta: {
+                            isChapterMode: snap.isChapterMode,
+                            chapterName: snap.chapter.name,
+                            topicNum: snap.topicIndex + 1,
+                            totalTopics: snap.totalTopics,
+                            isNewChapter: snap.isChapterMode || snap.topicIndex === 0
                         }
-                    })();
-                    toast = `✅ ${pending.length} pending Answer Key(s) abhi bheji ja rahi hain...`;
-                }
-                redirectTab = 'rank';
-            } else if (pathname === '/reset-leaderboard') {
-                leaderboard.daily = {};
-                leaderboard.weekly = {};
-                saveLeaderboard();
-                addLog('🗑️ Daily aur Weekly Leaderboard scores reset kar diye gaye.');
-                redirectTab = 'rank';
-                toast = '🗑️ Leaderboard scores reset ho gaye!';
-            } else if (pathname === '/save-progress') {
-                settings.progressEnabled = params.get('progressEnabled') === 'true';
-                settings.progressUnit = params.get('progressUnit') === 'topic' ? 'topic' : 'chapter';
-                settings.progressScope = params.get('progressScope') === 'selected' ? 'selected' : 'all';
-                settings.progressAdvanceRule = params.get('progressAdvanceRule') === 'every_slot' ? 'every_slot' : 'daily';
-                settings.progressChapterId = params.get('progressChapterId') || '1';
-                settings.progressTopicIndex = parseInt(params.get('progressTopicIndex') || '0', 10) || 0;
-                settings.progressLastStudyDate = '';
-                saveConfig();
-
-                const snap = getProgressSnapshot();
-                addLog(`🚀 Auto-Course ${settings.progressEnabled ? 'ON' : 'OFF'} (${settings.progressUnit}) | Start: ${snap.chapter.name}`);
-                redirectTab = 'course';
-                toast = '✅ Auto-Course settings save ho gayi!';
-            } else if (pathname === '/progress-next') {
-                moveProgressForward(true);
-                redirectTab = 'course';
-                toast = '⏭️ Next par shift kar diya!';
-            } else if (pathname === '/progress-prev') {
-                moveProgressBackward();
-                redirectTab = 'course';
-                toast = '⏮️ Pichle par aa gaye!';
-            } else if (pathname === '/send-current-course') {
-                const mode = params.get('mode') || 'qa';
-                const fromTab = params.get('fromTab') || 'home';
-                const snap = getProgressSnapshot();
-                const isPoll = mode === 'poll';
-
-                sendAIContent({
-                    chapterIds: [snap.chapter.id],
-                    specificTopic: snap.isChapterMode ? '' : snap.topic,
-                    type: isPoll ? 'WhatsApp Poll + Auto Answer' : 'Short + Long Q&A (Combo)',
-                    count: settings.slot2Count,
-                    shortCount: settings.slot1ShortCount,
-                    longCount: settings.slot1LongCount,
-                    courseMeta: {
-                        isChapterMode: snap.isChapterMode,
-                        chapterName: snap.chapter.name,
-                        topicNum: snap.topicIndex + 1,
-                        totalTopics: snap.totalTopics,
-                        isNewChapter: snap.isChapterMode || snap.topicIndex === 0
+                    });
+                    redirectTab = fromTab;
+                    toast = isPoll
+                        ? `📊 ${settings.slot2Count} MCQ Polls bheje ja rahe hain...`
+                        : `📚 ${settings.slot1ShortCount} Short + ${settings.slot1LongCount} Long Q&A bheje ja rahe hain...`;
+                } else if (pathname === '/save-config') {
+                    const newKey = (params.get('geminiApiKey') || '').trim();
+                    const newModel = (params.get('geminiModel') || 'auto').trim();
+                    const newGroup = (params.get('groupName') || '').trim();
+                    const newNature = (params.get('aiNature') || '').trim();
+                    settings.slashAskEnabled = params.get('slashAskEnabled') !== 'false';
+                    settings.slashOnlyTargetGroup = params.get('slashOnlyTargetGroup') !== 'false';
+                    if (newKey) {
+                        settings.geminiApiKey = newKey;
+                        detectedWorkingModel = '';
                     }
-                });
-                redirectTab = fromTab;
-                toast = isPoll
-                    ? `📊 ${settings.slot2Count} MCQ Polls bheje ja rahe hain...`
-                    : `📚 ${settings.slot1ShortCount} Short + ${settings.slot1LongCount} Long Q&A bheje ja rahe hain...`;
-            } else if (pathname === '/save-config') {
-                const newKey = (params.get('geminiApiKey') || '').trim();
-                const newModel = (params.get('geminiModel') || 'auto').trim();
-                const newGroup = (params.get('groupName') || '').trim();
-                const newNature = (params.get('aiNature') || '').trim();
-                settings.slashAskEnabled = params.get('slashAskEnabled') !== 'false';
-                settings.slashOnlyTargetGroup = params.get('slashOnlyTargetGroup') !== 'false';
-                if (newKey) {
-                    settings.geminiApiKey = newKey;
-                    detectedWorkingModel = '';
-                }
-                settings.geminiModel = newModel || 'auto';
-                if (newGroup) {
-                    settings.groupName = newGroup;
-                    targetGroupId = '';
-                    refreshGroups();
-                }
-                if (newNature) settings.aiNature = newNature;
-                saveConfig();
-                addLog(`✅ Config saved! Group: "${settings.groupName}", /Ask: ${settings.slashAskEnabled ? 'ON' : 'OFF'}`);
-                redirectTab = 'setup';
-                toast = '✅ Setup settings save ho gayi!';
-            } else if (pathname === '/save-schedule') {
-                const chapters = params.getAll('chapters').filter(Boolean);
-                settings.selectedChapters = chapters.length > 0 ? chapters : SYLLABUS.map(c => c.id);
-
-                const customTopic = (params.get('customTopic') || '').trim();
-                const topicSelect = (params.get('topicSelect') || '').trim();
-                settings.specificTopic = customTopic || topicSelect;
-
-                settings.slot1Enabled = params.get('slot1Enabled') === 'true';
-                settings.slot1Time = params.get('slot1Time') || '06:00';
-                settings.slot1Type = params.get('slot1Type') || 'Short + Long Q&A (Combo)';
-                settings.slot1Count = clampInt(params.get('slot1Count'), 1, 25, 3);
-                settings.slot1ShortCount = clampInt(params.get('slot1ShortCount'), 0, 15, 3);
-                settings.slot1LongCount = clampInt(params.get('slot1LongCount'), 0, 10, 1);
-
-                settings.slot2Enabled = params.get('slot2Enabled') === 'true';
-                settings.slot2Time = params.get('slot2Time') || '16:00';
-                settings.slot2Type = params.get('slot2Type') || 'WhatsApp Poll + Auto Answer';
-                settings.slot2Count = clampInt(params.get('slot2Count'), 1, 25, 5);
-                settings.slot2ShortCount = clampInt(params.get('slot2ShortCount'), 0, 15, 2);
-                settings.slot2LongCount = clampInt(params.get('slot2LongCount'), 0, 10, 1);
-
-                saveConfig();
-                addLog(`⏰ Schedule saved! Slot 1: ${settings.slot1Time} | Slot 2: ${settings.slot2Time}`);
-                redirectTab = 'schedule';
-                toast = '⏰ Schedule & Counts save ho gaye!';
-            } else if (pathname === '/send-now') {
-                const chapters = params.getAll('chapters').filter(Boolean);
-                const customTopic = (params.get('customTopic') || '').trim();
-                const topicSelect = (params.get('topicSelect') || '').trim();
-                const type = params.get('type') || 'WhatsApp Poll + Auto Answer';
-                const count = clampInt(params.get('count'), 1, 25, 5);
-                const shortCount = clampInt(params.get('shortCount'), 0, 15, 3);
-                const longCount = clampInt(params.get('longCount'), 0, 10, 1);
-
-                sendAIContent({
-                    chapterIds: chapters.length > 0 ? chapters : settings.selectedChapters,
-                    specificTopic: customTopic || topicSelect,
-                    type,
-                    count,
-                    shortCount,
-                    longCount
-                });
-                redirectTab = 'home';
-                toast = '🚀 AI content banakar group mein bheja ja raha hai...';
-            } else if (pathname === '/get-pairing') {
-                let rawPhone = (params.get('phone') || settings.phoneNumber).replace(/[^0-9]/g, '');
-                if (rawPhone.length === 10) rawPhone = '91' + rawPhone;
-                settings.phoneNumber = rawPhone;
-                saveConfig();
-                wantPairingCode = true;
-                latestQR = '';
-                latestPairingCode = 'Generating...';
-                botStatus = `⏳ ${settings.phoneNumber} ke liye Pairing Code ban raha hai...`;
-                addLog(`🔄 Fresh Pairing Code request (${settings.phoneNumber})...`);
-                clearSession();
-                restartBot(500);
-                redirectTab = 'home';
-                toast = '🔑 Naya Pairing Code generate ho raha hai...';
-            } else if (pathname === '/get-qr') {
-                wantPairingCode = false;
-                latestQR = '';
-                latestPairingCode = '';
-                botStatus = '⏳ Fresh QR Code ban raha hai...';
-                addLog('🔄 Fresh QR Code request start kiya...');
-                clearSession();
-                restartBot(500);
-                redirectTab = 'home';
-                toast = '📷 Fresh QR Code load ho raha hai...';
-            } else if (pathname === '/send-custom') {
-                const msg = params.get('message');
-                if (msg) {
-                    try {
-                        await sendToGroup(msg);
-                        addLog(`✅ Custom message "${settings.groupName}" mein bheja!`);
-                        toast = '✅ Custom message bhej diya gaya!';
-                    } catch (err) {
-                        addLog(`❌ Custom message error: ${err.message}`);
-                        toast = '❌ Error: Logs check karein';
+                    settings.geminiModel = newModel || 'auto';
+                    if (newGroup) {
+                        settings.groupName = newGroup;
+                        targetGroupId = '';
+                        refreshGroups();
                     }
+                    if (newNature) settings.aiNature = newNature;
+                    saveConfig();
+                    addLog(`✅ Config saved! Group: "${settings.groupName}", /Ask: ${settings.slashAskEnabled ? 'ON' : 'OFF'}`);
+                    redirectTab = 'setup';
+                    toast = '✅ Setup settings save ho gayi!';
+                } else if (pathname === '/save-schedule') {
+                    const chapters = params.getAll('chapters').filter(Boolean);
+                    settings.selectedChapters = chapters.length > 0 ? chapters : SYLLABUS.map(c => c.id);
+
+                    const customTopic = (params.get('customTopic') || '').trim();
+                    const topicSelect = (params.get('topicSelect') || '').trim();
+                    settings.specificTopic = customTopic || topicSelect;
+
+                    settings.slot1Enabled = params.get('slot1Enabled') === 'true';
+                    settings.slot1Time = params.get('slot1Time') || '06:00';
+                    settings.slot1Type = params.get('slot1Type') || 'Short + Long Q&A (Combo)';
+                    settings.slot1Count = clampInt(params.get('slot1Count'), 1, 25, 3);
+                    settings.slot1ShortCount = clampInt(params.get('slot1ShortCount'), 0, 15, 3);
+                    settings.slot1LongCount = clampInt(params.get('slot1LongCount'), 0, 10, 1);
+
+                    settings.slot2Enabled = params.get('slot2Enabled') === 'true';
+                    settings.slot2Time = params.get('slot2Time') || '16:00';
+                    settings.slot2Type = params.get('slot2Type') || 'WhatsApp Poll + Auto Answer';
+                    settings.slot2Count = clampInt(params.get('slot2Count'), 1, 25, 5);
+                    settings.slot2ShortCount = clampInt(params.get('slot2ShortCount'), 0, 15, 2);
+                    settings.slot2LongCount = clampInt(params.get('slot2LongCount'), 0, 10, 1);
+
+                    saveConfig();
+                    addLog(`⏰ Schedule saved! Slot 1: ${settings.slot1Time} | Slot 2: ${settings.slot2Time}`);
+                    redirectTab = 'schedule';
+                    toast = '⏰ Schedule & Counts save ho gaye!';
+                } else if (pathname === '/send-now') {
+                    const chapters = params.getAll('chapters').filter(Boolean);
+                    const customTopic = (params.get('customTopic') || '').trim();
+                    const topicSelect = (params.get('topicSelect') || '').trim();
+                    const type = params.get('type') || 'WhatsApp Poll + Auto Answer';
+                    const count = clampInt(params.get('count'), 1, 25, 5);
+                    const shortCount = clampInt(params.get('shortCount'), 0, 15, 3);
+                    const longCount = clampInt(params.get('longCount'), 0, 10, 1);
+
+                    sendAIContent({
+                        chapterIds: chapters.length > 0 ? chapters : settings.selectedChapters,
+                        specificTopic: customTopic || topicSelect,
+                        type,
+                        count,
+                        shortCount,
+                        longCount
+                    });
+                    redirectTab = 'home';
+                    toast = '🚀 AI content banakar group mein bheja ja raha hai...';
+                } else if (pathname === '/get-pairing') {
+                    let rawPhone = (params.get('phone') || settings.phoneNumber).replace(/[^0-9]/g, '');
+                    if (rawPhone.length === 10) rawPhone = '91' + rawPhone;
+                    settings.phoneNumber = rawPhone;
+                    saveConfig();
+                    wantPairingCode = true;
+                    latestQR = '';
+                    latestPairingCode = 'Generating...';
+                    botStatus = `⏳ ${settings.phoneNumber} ke liye Pairing Code ban raha hai...`;
+                    addLog(`🔄 Fresh Pairing Code request (${settings.phoneNumber})...`);
+                    clearSession();
+                    restartBot(500);
+                    redirectTab = 'home';
+                    toast = '🔑 Naya Pairing Code generate ho raha hai...';
+                } else if (pathname === '/get-qr') {
+                    wantPairingCode = false;
+                    latestQR = '';
+                    latestPairingCode = '';
+                    botStatus = '⏳ Fresh QR Code ban raha hai...';
+                    addLog('🔄 Fresh QR Code request start kiya...');
+                    clearSession();
+                    restartBot(500);
+                    redirectTab = 'home';
+                    toast = '📷 Fresh QR Code load ho raha hai...';
+                } else if (pathname === '/send-custom') {
+                    const msg = params.get('message');
+                    if (msg) {
+                        try {
+                            await sendToGroup(msg);
+                            addLog(`✅ Custom message "${settings.groupName}" mein bheja!`);
+                            toast = '✅ Custom message bhej diya gaya!';
+                        } catch (err) {
+                            addLog(`❌ Custom message error: ${err.message}`);
+                            toast = '❌ Error: Logs check karein';
+                        }
+                    }
+                    redirectTab = 'send';
                 }
-                redirectTab = 'send';
+            } catch (err) {
+                addLog(`❌ Action error: ${err.message}`);
+                toast = '❌ Error aaya, Logs dekhein';
             }
 
             const loc = `/?tab=${encodeURIComponent(redirectTab)}${toast ? '&msg=' + encodeURIComponent(toast) : ''}`;
@@ -3258,12 +3348,22 @@ http.createServer((req, res) => {
 
     res.writeHead(404);
     res.end('Not Found');
-}).listen(PORT, () => addLog(`Server running -> Open http://localhost:${PORT}`));
+});
+
+server.on('error', (err) => {
+    console.error('HTTP Server Error:', err?.message || err);
+});
+
+server.listen(PORT, '0.0.0.0', () => {
+    addLog(`✅ Server running on port ${PORT} | RAM: ${getRamMB()}MB`);
+});
 
 // ==========================================
-// WhatsApp Bot Start
+// WhatsApp Bot Start (Memory-Safe & Re-entry Protected)
 // ==========================================
 async function startBot() {
+    if (isStartingBot) return;
+    isStartingBot = true;
     stopCurrentSocket();
     let pairingRequested = false;
 
@@ -3288,7 +3388,9 @@ async function startBot() {
             logger: pino({ level: 'silent' }),
             browser: Browsers ? Browsers.ubuntu('Chrome') : ['Ubuntu', 'Chrome', '20.0.04'],
             syncFullHistory: false,
+            shouldSyncHistoryMessage: () => false,
             connectTimeoutMs: 60000,
+            keepAliveIntervalMs: 25000,
             markOnlineOnConnect: false,
             getMessage: async (key) => sentMessageCache.get(key?.id) || undefined
         });
@@ -3300,18 +3402,22 @@ async function startBot() {
         sock.ev.on('messages.upsert', ({ messages, type }) => {
             if (sock !== globalSock || !Array.isArray(messages)) return;
             for (const msg of messages) {
-                if (msg.pushName && msg.pushName.trim()) {
-                    const pJid = normJid(msg.key?.participantAlt || msg.key?.participant || msg.key?.remoteJid);
-                    if (pJid && !pJid.endsWith('@g.us')) {
-                        leaderboard.names[pJid] = msg.pushName.trim();
+                try {
+                    if (msg.pushName && msg.pushName.trim()) {
+                        const pJid = normJid(msg.key?.participantAlt || msg.key?.participant || msg.key?.remoteJid);
+                        if (pJid && !pJid.endsWith('@g.us')) {
+                            leaderboard.names[pJid] = msg.pushName.trim();
+                        }
                     }
-                }
-                if (msg.message?.pollUpdateMessage) {
-                    handlePollVoteMessage(msg);
-                    continue;
-                }
-                if (type === 'notify') {
-                    handleSlashQuestion(msg);
+                    if (msg.message?.pollUpdateMessage) {
+                        handlePollVoteMessage(msg);
+                        continue;
+                    }
+                    if (type === 'notify') {
+                        handleSlashQuestion(msg);
+                    }
+                } catch (e) {
+                    addLog(`⚠️ Message handler error: ${e.message}`);
                 }
             }
         });
@@ -3351,13 +3457,13 @@ async function startBot() {
                 if (statusCode === DisconnectReason.loggedOut) {
                     botStatus = 'Session Resetting...';
                     clearSession();
-                    restartBot(2000);
+                    restartBot(2500);
                 } else if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
                     botStatus = 'Finalizing Login...';
-                    restartBot(1000);
+                    restartBot(1200);
                 } else {
                     botStatus = 'Reconnecting...';
-                    restartBot(4000);
+                    restartBot(5000);
                 }
             }
 
@@ -3367,58 +3473,62 @@ async function startBot() {
                 latestPairingCode = '';
                 wantPairingCode = false;
                 botStatus = '✅ Connected & Ready!';
-                addLog('✅ Bot WhatsApp se connect ho gaya hai!');
+                addLog(`✅ Bot WhatsApp se connect ho gaya! (RAM: ${getRamMB()}MB)`);
                 refreshGroups();
 
                 if (!cronStarted) {
                     cronStarted = true;
                     cron.schedule('* * * * *', () => {
-                        if (!isLinked) return;
-                        const nowIST = new Date().toLocaleTimeString('en-GB', {
-                            timeZone: 'Asia/Kolkata',
-                            hour: '2-digit',
-                            minute: '2-digit',
-                            hour12: false
-                        });
-                        const todayInfo = getISTParts(0);
+                        try {
+                            if (!isLinked) return;
+                            const nowIST = new Date().toLocaleTimeString('en-GB', {
+                                timeZone: 'Asia/Kolkata',
+                                hour: '2-digit',
+                                minute: '2-digit',
+                                hour12: false
+                            });
+                            const todayInfo = getISTParts(0);
 
-                        checkPendingAnswerKeys();
+                            checkPendingAnswerKeys();
 
-                        if (settings.slot1Enabled && settings.slot1Time === nowIST && lastSlot1Minute !== nowIST) {
-                            lastSlot1Minute = nowIST;
-                            handleScheduledSlot(
-                                'Slot 1',
-                                settings.slot1Type,
-                                settings.slot1Count,
-                                settings.slot1ShortCount,
-                                settings.slot1LongCount
-                            );
-                        }
+                            if (settings.slot1Enabled && settings.slot1Time === nowIST && lastSlot1Minute !== nowIST) {
+                                lastSlot1Minute = nowIST;
+                                handleScheduledSlot(
+                                    'Slot 1',
+                                    settings.slot1Type,
+                                    settings.slot1Count,
+                                    settings.slot1ShortCount,
+                                    settings.slot1LongCount
+                                );
+                            }
 
-                        if (settings.slot2Enabled && settings.slot2Time === nowIST && lastSlot2Minute !== nowIST) {
-                            lastSlot2Minute = nowIST;
-                            handleScheduledSlot(
-                                'Slot 2',
-                                settings.slot2Type,
-                                settings.slot2Count,
-                                settings.slot2ShortCount,
-                                settings.slot2LongCount
-                            );
-                        }
+                            if (settings.slot2Enabled && settings.slot2Time === nowIST && lastSlot2Minute !== nowIST) {
+                                lastSlot2Minute = nowIST;
+                                handleScheduledSlot(
+                                    'Slot 2',
+                                    settings.slot2Type,
+                                    settings.slot2Count,
+                                    settings.slot2ShortCount,
+                                    settings.slot2LongCount
+                                );
+                            }
 
-                        if (settings.dailyRankEnabled && settings.dailyRankTime === nowIST && lastDailyRankMinute !== nowIST) {
-                            lastDailyRankMinute = nowIST;
-                            sendLeaderboardToGroup('daily', settings.dailyRankTarget, false);
-                        }
+                            if (settings.dailyRankEnabled && settings.dailyRankTime === nowIST && lastDailyRankMinute !== nowIST) {
+                                lastDailyRankMinute = nowIST;
+                                sendLeaderboardToGroup('daily', settings.dailyRankTarget, false);
+                            }
 
-                        if (
-                            settings.weeklyRankEnabled &&
-                            Number(settings.weeklyRankDay) === todayInfo.dayOfWeek &&
-                            settings.weeklyRankTime === nowIST &&
-                            lastWeeklyRankMinute !== nowIST
-                        ) {
-                            lastWeeklyRankMinute = nowIST;
-                            sendLeaderboardToGroup('weekly', 'today', false);
+                            if (
+                                settings.weeklyRankEnabled &&
+                                Number(settings.weeklyRankDay) === todayInfo.dayOfWeek &&
+                                settings.weeklyRankTime === nowIST &&
+                                lastWeeklyRankMinute !== nowIST
+                            ) {
+                                lastWeeklyRankMinute = nowIST;
+                                sendLeaderboardToGroup('weekly', 'today', false);
+                            }
+                        } catch (cronErr) {
+                            addLog(`⚠️ Cron error: ${cronErr.message}`);
                         }
                     });
                 }
@@ -3426,7 +3536,9 @@ async function startBot() {
         });
     } catch (err) {
         addLog(`❌ Bot start error: ${err.message}`);
-        restartBot(4000);
+        restartBot(5000);
+    } finally {
+        isStartingBot = false;
     }
 }
 
