@@ -7,7 +7,6 @@ const baileys = require('@whiskeysockets/baileys');
 const makeWASocket = baileys.default || baileys.makeWASocket;
 const { useMultiFileAuthState, DisconnectReason, Browsers } = baileys;
 const pino = require('pino');
-const cron = require('node-cron');
 
 // ==========================================
 // Global Crash Shield (Render Auto-Restart Fix)
@@ -242,6 +241,11 @@ const DEFAULT_SETTINGS = {
     slot2Count: 5,
     slot2ShortCount: 2,
     slot2LongCount: 1,
+    // Date-wise Auto-Trigger Locks (Agle din automatic reset!)
+    lastSlot1RunDate: '',
+    lastSlot2RunDate: '',
+    lastDailyRankRunDate: '',
+    lastWeeklyRankRunKey: '',
     // Delayed Answer Key, Anti-Cheat & Leaderboard Settings
     answerDelayMins: 90,
     minAttemptsForAnswer: 2,
@@ -333,7 +337,40 @@ function getActiveApiKey() {
     return raw.trim().replace(/^["']|["']$/g, '');
 }
 
-// IST Date / Week Helpers
+// ==========================================
+// Reliable IST Clock & Date Helpers
+// ==========================================
+function getISTClock() {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'Asia/Kolkata',
+        hour: '2-digit',
+        minute: '2-digit',
+        hourCycle: 'h23'
+    }).formatToParts(new Date());
+    const map = {};
+    for (const p of parts) map[p.type] = p.value;
+    const hh = parseInt(map.hour, 10) || 0;
+    const mm = parseInt(map.minute, 10) || 0;
+    const hhmm = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+    return { hh, mm, hhmm, totalMins: hh * 60 + mm };
+}
+
+function parseTimeToMins(hhmm) {
+    const m = String(hhmm || '').trim().match(/^(\d{1,2}):(\d{2})$/);
+    if (!m) return -1;
+    const hh = parseInt(m[1], 10);
+    const mm = parseInt(m[2], 10);
+    if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return -1;
+    return hh * 60 + mm;
+}
+
+// 3-minute catch-up window: agar exact minute par WhatsApp reconnect ho raha ho toh bhi miss na ho
+function isSlotDue(slotTime, nowMins) {
+    const targetMins = parseTimeToMins(slotTime);
+    if (targetMins === -1) return false;
+    return nowMins >= targetMins && nowMins <= targetMins + 3;
+}
+
 function getISTParts(offsetDays = 0) {
     const d = new Date(Date.now() + offsetDays * 86400000);
     const fmt = new Intl.DateTimeFormat('en-CA', {
@@ -383,11 +420,6 @@ let latestQR = '';
 let latestPairingCode = '';
 let wantPairingCode = false;
 let isLinked = false;
-let cronStarted = false;
-let lastSlot1Minute = '';
-let lastSlot2Minute = '';
-let lastDailyRankMinute = '';
-let lastWeeklyRankMinute = '';
 let availableGroups = [];
 let targetGroupId = '';
 let detectedWorkingModel = '';
@@ -2027,6 +2059,86 @@ async function handleScheduledSlot(slotLabel, type, count, shortCount, longCount
 }
 
 // ==========================================
+// 15-Second Reliable Daily Auto-Scheduler
+// ==========================================
+function runSchedulerTick() {
+    try {
+        if (!isLinked) return;
+        const clock = getISTClock();
+        const todayInfo = getISTParts(0);
+        const todayIST = todayInfo.dateStr;
+
+        // 1. Delayed Poll Answer Keys
+        checkPendingAnswerKeys();
+
+        // 2. Daily Slot 1 (Runs once per IST date, auto-resets next day!)
+        if (
+            settings.slot1Enabled &&
+            settings.lastSlot1RunDate !== todayIST &&
+            isSlotDue(settings.slot1Time, clock.totalMins)
+        ) {
+            settings.lastSlot1RunDate = todayIST;
+            saveConfig();
+            addLog(`⏰ Auto-Trigger Slot 1 (${settings.slot1Time} IST | ${todayIST})`);
+            handleScheduledSlot(
+                'Slot 1',
+                settings.slot1Type,
+                settings.slot1Count,
+                settings.slot1ShortCount,
+                settings.slot1LongCount
+            );
+        }
+
+        // 3. Daily Slot 2 (Runs once per IST date, auto-resets next day!)
+        if (
+            settings.slot2Enabled &&
+            settings.lastSlot2RunDate !== todayIST &&
+            isSlotDue(settings.slot2Time, clock.totalMins)
+        ) {
+            settings.lastSlot2RunDate = todayIST;
+            saveConfig();
+            addLog(`⏰ Auto-Trigger Slot 2 (${settings.slot2Time} IST | ${todayIST})`);
+            handleScheduledSlot(
+                'Slot 2',
+                settings.slot2Type,
+                settings.slot2Count,
+                settings.slot2ShortCount,
+                settings.slot2LongCount
+            );
+        }
+
+        // 4. Daily Winner Leaderboard Image
+        if (
+            settings.dailyRankEnabled &&
+            settings.lastDailyRankRunDate !== todayIST &&
+            isSlotDue(settings.dailyRankTime, clock.totalMins)
+        ) {
+            settings.lastDailyRankRunDate = todayIST;
+            saveConfig();
+            addLog(`🏆 Auto-Trigger Daily Leaderboard (${settings.dailyRankTime} IST | ${todayIST})`);
+            sendLeaderboardToGroup('daily', settings.dailyRankTarget, false);
+        }
+
+        // 5. Weekly Champions Leaderboard Image
+        if (
+            settings.weeklyRankEnabled &&
+            Number(settings.weeklyRankDay) === todayInfo.dayOfWeek &&
+            settings.lastWeeklyRankRunKey !== todayInfo.weekKey &&
+            isSlotDue(settings.weeklyRankTime, clock.totalMins)
+        ) {
+            settings.lastWeeklyRankRunKey = todayInfo.weekKey;
+            saveConfig();
+            addLog(`🏆 Auto-Trigger Weekly Leaderboard (${WEEKDAYS[todayInfo.dayOfWeek]} ${settings.weeklyRankTime} IST)`);
+            sendLeaderboardToGroup('weekly', 'today', false);
+        }
+    } catch (err) {
+        addLog(`⚠️ Scheduler error: ${err.message}`);
+    }
+}
+
+setInterval(runSchedulerTick, 15000);
+
+// ==========================================
 // Modern App-Style HTML Dashboard
 // ==========================================
 function renderTypeOptions(selectedVal) {
@@ -2063,6 +2175,11 @@ function getDashboardHTML(activeTab = 'home', toastMsg = '') {
     const todayRanked = getRankedEntries('daily', 'today').list;
     const weeklyRanked = getRankedEntries('weekly').list;
     const ramMB = getRamMB();
+    const todayIST = getTodayIST();
+    const clockIST = getISTClock().hhmm;
+
+    const slot1DoneToday = settings.lastSlot1RunDate === todayIST;
+    const slot2DoneToday = settings.lastSlot2RunDate === todayIST;
 
     const startChapterOptions = SYLLABUS.map(
         ch => `<option value="${ch.id}" ${prog.chapter.id === ch.id ? 'selected' : ''}>${escapeHtml(ch.name)}${ch.important ? ' ⭐' : ''}</option>`
@@ -2240,6 +2357,7 @@ function getDashboardHTML(activeTab = 'home', toastMsg = '') {
         .s-tile { background: #f8fafc; border: 1px solid var(--border); border-radius: 12px; padding: 11px; }
         .s-tile-time { font-size: 18px; font-weight: 800; color: var(--text); margin: 3px 0; }
         .s-tile-type { font-size: 11.5px; color: var(--muted); font-weight: 600; }
+        .s-tile-run { font-size: 10.5px; font-weight: 700; margin-top: 5px; color: #047857; }
 
         .credit-footer { text-align: center; margin: 18px 0 6px 0; }
         .credit-pill {
@@ -2281,7 +2399,7 @@ function getDashboardHTML(activeTab = 'home', toastMsg = '') {
             <div class="hero-top">
                 <div>
                     <h1>💻 Class 10 Computer Bot</h1>
-                    <div class="hero-sub">UP Board AI Study, Polls &amp; /Ask Bot</div>
+                    <div class="hero-sub">IST Clock: <span id="ist-clock">${escapeHtml(clockIST)}</span> • Daily Auto Scheduler</div>
                 </div>
                 <div class="status-pill">
                     <span id="status-dot" class="dot ${isLinked ? 'live' : ''}"></span>
@@ -2387,6 +2505,9 @@ function getDashboardHTML(activeTab = 'home', toastMsg = '') {
                         </div>
                         <div class="s-tile-time">${escapeHtml(settings.slot1Time)}</div>
                         <div class="s-tile-type">${escapeHtml(formatSlotSummary(settings.slot1Type, settings.slot1Count, settings.slot1ShortCount, settings.slot1LongCount))}</div>
+                        <div class="s-tile-run" style="color:${slot1DoneToday ? '#047857' : '#d97706'};">
+                            ${slot1DoneToday ? '✅ Aaj bheja ja chuka (Kal fir chalega)' : '⏳ Aaj ' + escapeHtml(settings.slot1Time) + ' par chalega'}
+                        </div>
                     </div>
                     <div class="s-tile">
                         <div style="font-size:11px; font-weight:700; color:${settings.slot2Enabled ? '#059669' : '#dc2626'};">
@@ -2394,6 +2515,9 @@ function getDashboardHTML(activeTab = 'home', toastMsg = '') {
                         </div>
                         <div class="s-tile-time">${escapeHtml(settings.slot2Time)}</div>
                         <div class="s-tile-type">${escapeHtml(formatSlotSummary(settings.slot2Type, settings.slot2Count, settings.slot2ShortCount, settings.slot2LongCount))}</div>
+                        <div class="s-tile-run" style="color:${slot2DoneToday ? '#047857' : '#d97706'};">
+                            ${slot2DoneToday ? '✅ Aaj bheja ja chuka (Kal fir chalega)' : '⏳ Aaj ' + escapeHtml(settings.slot2Time) + ' par chalega'}
+                        </div>
                     </div>
                 </div>
             </div>
@@ -2972,10 +3096,12 @@ function getDashboardHTML(activeTab = 'home', toastMsg = '') {
                     var statusDot = document.getElementById('status-dot');
                     var authBox = document.getElementById('auth-box');
                     var ramEl = document.getElementById('ram-stat');
+                    var clkEl = document.getElementById('ist-clock');
 
                     if (statusText) statusText.innerText = d.status;
                     if (statusShort) statusShort.innerText = d.isLinked ? 'Online' : 'Linking...';
                     if (ramEl && d.ramMB) ramEl.innerText = d.ramMB + 'MB • ' + d.uptime;
+                    if (clkEl && d.istClock) clkEl.innerText = d.istClock;
                     if (statusDot) {
                         if (d.isLinked) statusDot.classList.add('live');
                         else statusDot.classList.remove('live');
@@ -3067,7 +3193,7 @@ const server = http.createServer((req, res) => {
     if ((req.method === 'GET' || req.method === 'HEAD') && (pathname === '/ping' || pathname === '/health')) {
         res.writeHead(200, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' });
         if (req.method === 'HEAD') return res.end();
-        return res.end(`OK | WA: ${isLinked ? 'Online' : 'Offline'} | RAM: ${getRamMB()}MB | Uptime: ${formatUptime()}`);
+        return res.end(`OK | WA: ${isLinked ? 'Online' : 'Offline'} | IST: ${getISTClock().hhmm} | RAM: ${getRamMB()}MB | Uptime: ${formatUptime()}`);
     }
 
     if (req.method === 'HEAD' && pathname === '/') {
@@ -3087,6 +3213,7 @@ const server = http.createServer((req, res) => {
         return res.end(JSON.stringify({
             status: botStatus,
             isLinked,
+            istClock: getISTClock().hhmm,
             ramMB: getRamMB(),
             uptime: formatUptime(),
             qr: latestQR,
@@ -3136,6 +3263,7 @@ const server = http.createServer((req, res) => {
 
             try {
                 if (pathname === '/save-rank-settings') {
+                    const nowMins = getISTClock().totalMins;
                     settings.antiCheatEnabled = params.get('antiCheatEnabled') !== 'false';
                     settings.pollGapLimitSecs = clampInt(params.get('pollGapLimitSecs'), 15, 600, 60);
                     const acTarget = params.get('antiCheatTarget');
@@ -3143,12 +3271,24 @@ const server = http.createServer((req, res) => {
 
                     settings.answerDelayMins = clampInt(params.get('answerDelayMins'), 5, 480, 90);
                     settings.minAttemptsForAnswer = clampInt(params.get('minAttemptsForAnswer'), 1, 50, 2);
+
+                    const newDailyTime = params.get('dailyRankTime') || '07:30';
+                    const newWeeklyTime = params.get('weeklyRankTime') || '20:00';
+                    const newWeeklyDay = clampInt(params.get('weeklyRankDay'), 0, 6, 0);
+
+                    if (newDailyTime !== settings.dailyRankTime || parseTimeToMins(newDailyTime) > nowMins) {
+                        settings.lastDailyRankRunDate = '';
+                    }
+                    if (newWeeklyTime !== settings.weeklyRankTime || newWeeklyDay !== Number(settings.weeklyRankDay)) {
+                        settings.lastWeeklyRankRunKey = '';
+                    }
+
                     settings.dailyRankEnabled = params.get('dailyRankEnabled') === 'true';
-                    settings.dailyRankTime = params.get('dailyRankTime') || '07:30';
+                    settings.dailyRankTime = newDailyTime;
                     settings.dailyRankTarget = params.get('dailyRankTarget') === 'today' ? 'today' : 'yesterday';
                     settings.weeklyRankEnabled = params.get('weeklyRankEnabled') === 'true';
-                    settings.weeklyRankDay = clampInt(params.get('weeklyRankDay'), 0, 6, 0);
-                    settings.weeklyRankTime = params.get('weeklyRankTime') || '20:00';
+                    settings.weeklyRankDay = newWeeklyDay;
+                    settings.weeklyRankTime = newWeeklyTime;
                     saveConfig();
                     addLog(`🛡️ Anti-Cheat (${settings.antiCheatEnabled ? settings.pollGapLimitSecs + 's, ' + settings.antiCheatTarget : 'OFF'}) & Rank settings saved!`);
                     redirectTab = 'rank';
@@ -3252,6 +3392,7 @@ const server = http.createServer((req, res) => {
                     redirectTab = 'setup';
                     toast = '✅ Setup settings save ho gayi!';
                 } else if (pathname === '/save-schedule') {
+                    const nowMins = getISTClock().totalMins;
                     const chapters = params.getAll('chapters').filter(Boolean);
                     settings.selectedChapters = chapters.length > 0 ? chapters : SYLLABUS.map(c => c.id);
 
@@ -3259,24 +3400,35 @@ const server = http.createServer((req, res) => {
                     const topicSelect = (params.get('topicSelect') || '').trim();
                     settings.specificTopic = customTopic || topicSelect;
 
+                    const newSlot1Time = params.get('slot1Time') || '06:00';
+                    const newSlot2Time = params.get('slot2Time') || '16:00';
+
+                    // Agar naya time set kiya ya aage ka time hai, toh aaj ke liye fresh trigger allow karein
+                    if (newSlot1Time !== settings.slot1Time || parseTimeToMins(newSlot1Time) > nowMins) {
+                        settings.lastSlot1RunDate = '';
+                    }
+                    if (newSlot2Time !== settings.slot2Time || parseTimeToMins(newSlot2Time) > nowMins) {
+                        settings.lastSlot2RunDate = '';
+                    }
+
                     settings.slot1Enabled = params.get('slot1Enabled') === 'true';
-                    settings.slot1Time = params.get('slot1Time') || '06:00';
+                    settings.slot1Time = newSlot1Time;
                     settings.slot1Type = params.get('slot1Type') || 'Short + Long Q&A (Combo)';
                     settings.slot1Count = clampInt(params.get('slot1Count'), 1, 25, 3);
                     settings.slot1ShortCount = clampInt(params.get('slot1ShortCount'), 0, 15, 3);
                     settings.slot1LongCount = clampInt(params.get('slot1LongCount'), 0, 10, 1);
 
                     settings.slot2Enabled = params.get('slot2Enabled') === 'true';
-                    settings.slot2Time = params.get('slot2Time') || '16:00';
+                    settings.slot2Time = newSlot2Time;
                     settings.slot2Type = params.get('slot2Type') || 'WhatsApp Poll + Auto Answer';
                     settings.slot2Count = clampInt(params.get('slot2Count'), 1, 25, 5);
                     settings.slot2ShortCount = clampInt(params.get('slot2ShortCount'), 0, 15, 2);
                     settings.slot2LongCount = clampInt(params.get('slot2LongCount'), 0, 10, 1);
 
                     saveConfig();
-                    addLog(`⏰ Schedule saved! Slot 1: ${settings.slot1Time} | Slot 2: ${settings.slot2Time}`);
+                    addLog(`⏰ Schedule saved! Slot 1: ${settings.slot1Time} | Slot 2: ${settings.slot2Time} (IST abhi: ${getISTClock().hhmm})`);
                     redirectTab = 'schedule';
-                    toast = '⏰ Schedule & Counts save ho gaye!';
+                    toast = '⏰ Daily Auto Schedule save ho gaya!';
                 } else if (pathname === '/send-now') {
                     const chapters = params.getAll('chapters').filter(Boolean);
                     const customTopic = (params.get('customTopic') || '').trim();
@@ -3355,7 +3507,7 @@ server.on('error', (err) => {
 });
 
 server.listen(PORT, '0.0.0.0', () => {
-    addLog(`✅ Server running on port ${PORT} | RAM: ${getRamMB()}MB`);
+    addLog(`✅ Server running on port ${PORT} | IST: ${getISTClock().hhmm} | RAM: ${getRamMB()}MB`);
 });
 
 // ==========================================
@@ -3473,65 +3625,10 @@ async function startBot() {
                 latestPairingCode = '';
                 wantPairingCode = false;
                 botStatus = '✅ Connected & Ready!';
-                addLog(`✅ Bot WhatsApp se connect ho gaya! (RAM: ${getRamMB()}MB)`);
+                addLog(`✅ Bot WhatsApp se connect ho gaya! (IST: ${getISTClock().hhmm} | RAM: ${getRamMB()}MB)`);
                 refreshGroups();
-
-                if (!cronStarted) {
-                    cronStarted = true;
-                    cron.schedule('* * * * *', () => {
-                        try {
-                            if (!isLinked) return;
-                            const nowIST = new Date().toLocaleTimeString('en-GB', {
-                                timeZone: 'Asia/Kolkata',
-                                hour: '2-digit',
-                                minute: '2-digit',
-                                hour12: false
-                            });
-                            const todayInfo = getISTParts(0);
-
-                            checkPendingAnswerKeys();
-
-                            if (settings.slot1Enabled && settings.slot1Time === nowIST && lastSlot1Minute !== nowIST) {
-                                lastSlot1Minute = nowIST;
-                                handleScheduledSlot(
-                                    'Slot 1',
-                                    settings.slot1Type,
-                                    settings.slot1Count,
-                                    settings.slot1ShortCount,
-                                    settings.slot1LongCount
-                                );
-                            }
-
-                            if (settings.slot2Enabled && settings.slot2Time === nowIST && lastSlot2Minute !== nowIST) {
-                                lastSlot2Minute = nowIST;
-                                handleScheduledSlot(
-                                    'Slot 2',
-                                    settings.slot2Type,
-                                    settings.slot2Count,
-                                    settings.slot2ShortCount,
-                                    settings.slot2LongCount
-                                );
-                            }
-
-                            if (settings.dailyRankEnabled && settings.dailyRankTime === nowIST && lastDailyRankMinute !== nowIST) {
-                                lastDailyRankMinute = nowIST;
-                                sendLeaderboardToGroup('daily', settings.dailyRankTarget, false);
-                            }
-
-                            if (
-                                settings.weeklyRankEnabled &&
-                                Number(settings.weeklyRankDay) === todayInfo.dayOfWeek &&
-                                settings.weeklyRankTime === nowIST &&
-                                lastWeeklyRankMinute !== nowIST
-                            ) {
-                                lastWeeklyRankMinute = nowIST;
-                                sendLeaderboardToGroup('weekly', 'today', false);
-                            }
-                        } catch (cronErr) {
-                            addLog(`⚠️ Cron error: ${cronErr.message}`);
-                        }
-                    });
-                }
+                // Connect hote hi turant check kar lein ki koi slot due toh nahi hai
+                setTimeout(runSchedulerTick, 3000);
             }
         });
     } catch (err) {
